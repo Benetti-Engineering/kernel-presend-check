@@ -1,0 +1,463 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# kernel-presend-check - build-test a Linux kernel patch series before
+# sending it, over the configurations the 0-day kernel test robot tends to
+# catch: allmodconfig on several architectures, gcc and clang, the touched
+# drivers with common optional subsystems disabled (CONFIG_PM, OF, ...), and
+# random configurations. Only the directories touched by the series are
+# built, with W=1, and warnings are reported when they hit changed lines.
+#
+# Run it from the top of a kernel tree, on the branch to check.
+
+set -u
+
+VERSION=1.0.0
+
+usage() {
+	cat <<EOF
+Usage: ${0##*/} [options]
+
+Build-test the commits <base>..HEAD of the kernel tree in the current
+directory.
+
+Options:
+  -b BASE     base of the series (default: @{upstream}, else HEAD~1)
+  -o DIR      output directory for builds and logs
+              (default: ../kpc-out-<branch>)
+  -j N        parallel make jobs (default: nproc)
+  -r N        number of random configurations (default: 10, 0 to skip)
+  -O LIST     comma-separated options to disable one at a time, keeping
+              the touched drivers enabled
+              (default: $DEFAULT_OFF)
+  -a LIST     comma-separated architectures among: x86_64,i386,arm64,arm
+              (default: all those with a compiler available)
+  -s          skip the clang builds
+  -k          keep going: do not stop at the first failing build
+  -V          print the version and exit
+  -h          show this help
+
+Cross compilers are looked up in PATH: aarch64-*-gcc for arm64 and
+arm-*-gcc for arm. Prepend their directory to PATH, or set
+KPC_TOOLCHAIN_PATH to a colon-separated list of directories to search.
+EOF
+}
+
+DEFAULT_OFF="PM,PM_SLEEP,PM_DEVFREQ,OF,COMMON_CLK,REGULATOR,RESET_CONTROLLER,DEBUG_FS,THERMAL,ACPI"
+
+BASE=
+OUT=
+JOBS=$(nproc)
+NRAND=10
+OFF_LIST=$DEFAULT_OFF
+ARCHS=
+NOCLANG=0
+KEEPGOING=0
+
+while getopts "b:o:j:r:O:a:skVh" opt; do
+	case $opt in
+	b) BASE=$OPTARG ;;
+	o) OUT=$OPTARG ;;
+	j) JOBS=$OPTARG ;;
+	r) NRAND=$OPTARG ;;
+	O) OFF_LIST=$OPTARG ;;
+	a) ARCHS=$OPTARG ;;
+	s) NOCLANG=1 ;;
+	k) KEEPGOING=1 ;;
+	V) echo "${0##*/} $VERSION"; exit 0 ;;
+	h) usage; exit 0 ;;
+	*) usage >&2; exit 2 ;;
+	esac
+done
+
+die() { echo "error: $*" >&2; exit 2; }
+
+[ -f Kbuild ] && [ -f scripts/config ] || die "run it from the top of a kernel tree"
+SRC=$(pwd -P)
+
+if [ -n "${KPC_TOOLCHAIN_PATH:-}" ]; then
+	PATH=$KPC_TOOLCHAIN_PATH:$PATH
+fi
+
+if [ -z "$BASE" ]; then
+	BASE=$(git rev-parse -q --verify '@{upstream}' 2>/dev/null) || BASE=HEAD~1
+fi
+git rev-parse -q --verify "$BASE^{commit}" >/dev/null || die "bad base: $BASE"
+BRANCH=$(git rev-parse --abbrev-ref HEAD)
+[ -n "$OUT" ] || OUT=$(dirname "$SRC")/kpc-out-${BRANCH//\//-}
+mkdir -p "$OUT" || die "cannot create $OUT"
+OUT=$(cd "$OUT" && pwd -P)
+
+# ---------------------------------------------------------------------------
+# What the series touches
+
+mapfile -t FILES < <(git diff --name-only --diff-filter=AMR "$BASE" HEAD)
+[ ${#FILES[@]} -gt 0 ] || die "no changed files in $BASE..HEAD"
+
+# Directories to build: those of the touched .c files, and of the touched
+# headers when they are next to C files (not under include/).
+declare -A DIRSET=()
+for f in "${FILES[@]}"; do
+	case $f in
+	include/* | arch/*/include/*) ;;
+	*.c | *.h) DIRSET[$(dirname "$f")]=1 ;;
+	esac
+done
+DIRS=("${!DIRSET[@]}")
+[ ${#DIRS[@]} -gt 0 ] || die "no buildable directory touched (only headers under include/?)"
+
+# Kconfig symbols that build the touched directories: obj-$(CONFIG_X) in the
+# directory Makefile, and the parent Makefile line that descends into it.
+declare -A SYMSET=()
+for d in "${DIRS[@]}"; do
+	for mk in "$d/Makefile" "$d/Kbuild"; do
+		[ -f "$mk" ] || continue
+		for s in $(sed -n 's/^obj-\$(CONFIG_\([A-Za-z0-9_]*\)).*/\1/p' "$mk"); do
+			SYMSET[$s]=1
+		done
+	done
+	parent=$(dirname "$d")
+	for mk in "$parent/Makefile" "$parent/Kbuild"; do
+		[ -f "$mk" ] || continue
+		for s in $(grep -E "^obj-\\\$\\(CONFIG_[A-Za-z0-9_]+\\).*[[:space:]]$(basename "$d")/" "$mk" |
+			   sed -n 's/^obj-\$(CONFIG_\([A-Za-z0-9_]*\)).*/\1/p'); do
+			SYMSET[$s]=1
+		done
+	done
+done
+SYMS=("${!SYMSET[@]}")
+[ ${#SYMS[@]} -gt 0 ] || die "cannot find the Kconfig symbols of: ${DIRS[*]}"
+
+# Changed lines, to match warnings against: "file:line" keys.
+declare -A CHANGED=()
+cur=
+while IFS= read -r l; do
+	case $l in
+	"+++ b/"*) cur=${l#+++ b/} ;;
+	"@@ "*)
+		r=${l#*+}; r=${r%% *}
+		start=${r%,*}; cnt=1
+		[ "$r" != "$start" ] && cnt=${r#*,}
+		for ((i = start; i < start + cnt; i++)); do
+			CHANGED["$cur:$i"]=1
+		done
+		;;
+	esac
+done < <(git diff -U0 "$BASE" HEAD)
+
+# ---------------------------------------------------------------------------
+# Toolchains
+
+find_cross() {
+	local pat=$1 c
+	for c in $(compgen -c | grep -E "^$pat-gcc\$" | sort -u); do
+		echo "${c%gcc}"
+		return 0
+	done
+	return 1
+}
+
+declare -A CROSS=()
+have_libelf() { echo '#include <gelf.h>' | gcc -E - >/dev/null 2>&1; }
+if command -v gcc >/dev/null; then
+	if have_libelf; then CROSS[x86_64]=""; fi
+	CROSS[i386]=""
+fi
+c=$(find_cross 'aarch64-([a-z0-9_]+-)*(linux-gnu|linux)') && CROSS[arm64]=$c
+c=$(find_cross 'arm-([a-z0-9_]+-)*(eabi|linux-gnueabihf|linux-gnueabi)') && CROSS[arm]=$c
+
+if [ -n "$ARCHS" ]; then
+	IFS=, read -ra WANT <<<"$ARCHS"
+else
+	WANT=(x86_64 i386 arm64 arm)
+fi
+USE_ARCHS=()
+SKIPPED=()
+for a in "${WANT[@]}"; do
+	if [ -n "${CROSS[$a]+x}" ]; then
+		USE_ARCHS+=("$a")
+	else
+		case $a in
+		x86_64) SKIPPED+=("x86_64 (gcc or libelf headers missing)") ;;
+		*) SKIPPED+=("$a (no compiler in PATH)") ;;
+		esac
+	fi
+done
+[ ${#USE_ARCHS[@]} -gt 0 ] || die "no usable compiler"
+
+HAVE_CLANG=0
+[ $NOCLANG = 0 ] && command -v clang >/dev/null && HAVE_CLANG=1
+HAVE_SPARSE=0
+command -v sparse >/dev/null && HAVE_SPARSE=1
+
+# Without the openssl headers, scripts/sign-file cannot be built: don't
+# sign modules (MODULE_SIG and IMA_APPRAISE_MODSIG select it, and
+# SECURITY_LOCKDOWN_LSM selects MODULE_SIG).
+NOSIGN=()
+if ! echo '#include <openssl/opensslv.h>' | gcc -E - >/dev/null 2>&1; then
+	NOSIGN=(-d SECURITY_LOCKDOWN_LSM -d MODULE_SIG -d MODULE_SIG_ALL -d IMA_APPRAISE_MODSIG)
+fi
+
+# ---------------------------------------------------------------------------
+# Kconfig dependencies, to build a minimal configuration (allnoconfig plus
+# the touched drivers and what they depend on): there, most optional
+# subsystems are off, including the ones other options select.
+
+KCONFIG_INDEX=$OUT/kconfig.index
+grep -rnE '^[[:space:]]*(menu)?config [A-Za-z0-9_]+[[:space:]]*$' \
+	--include='Kconfig*' "$SRC" >"$KCONFIG_INDEX" 2>/dev/null
+
+# Print the symbols named in the "depends on" lines of a symbol, except the
+# negated ones.
+kconfig_deps() {
+	local sym=$1 entry file line
+	grep -E "config ${sym}[[:space:]]*\$" "$KCONFIG_INDEX" | while IFS= read -r entry; do
+		file=${entry%%:*}
+		line=${entry#*:}; line=${line%%:*}
+		awk -v start="$line" '
+			NR <= start { next }
+			/^[[:space:]]*(menu)?config |^(endmenu|endif|endchoice|menu |choice|source |comment |if )/ { exit }
+			/^[[:space:]]*depends on/ {
+				sub(/^[[:space:]]*depends on/, "")
+				dep = $0
+				while (dep ~ /\\$/ && (getline more) > 0) { sub(/\\$/, "", dep); dep = dep " " more }
+				print dep
+			}' "$file"
+	done | sed -E 's/![[:space:]]*[A-Za-z0-9_]+//g; s/![[:space:]]*\([^)]*\)//g' |
+		grep -oE '\b[A-Z][A-Z0-9_]+\b' | grep -vE '^(y|m|n)$' | sort -u
+}
+
+# All the dependencies, recursively, up to a few levels
+kconfig_deps_closure() {
+	local -A seen=()
+	local todo=("$@") next s d depth
+	for ((depth = 0; depth < 6 && ${#todo[@]} > 0; depth++)); do
+		next=()
+		for s in "${todo[@]}"; do
+			for d in $(kconfig_deps "$s"); do
+				[ -n "${seen[$d]+x}" ] && continue
+				seen[$d]=1
+				next+=("$d")
+			done
+		done
+		todo=("${next[@]}")
+	done
+	printf '%s\n' "${!seen[@]}"
+}
+
+# ---------------------------------------------------------------------------
+# Builds
+
+RESULTS=()
+FAILED=0
+DEPS=()
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+# enabled CONFIG -> 0 when every touched symbol is enabled
+syms_enabled() {
+	local cfg=$1 s
+	for s in "${SYMS[@]}"; do
+		grep -qE "^CONFIG_$s=(y|m)\$" "$cfg" || return 1
+	done
+}
+
+# Warnings and errors of a log that hit the series: changed lines, or
+# anywhere for errors in touched files.
+filter_log() {
+	local logf=$1 line f n rel kind
+	grep -E '^[^ ]+:[0-9]+(:[0-9]+)?: (warning|error):' "$logf" | sort -u |
+	while IFS= read -r line; do
+		f=${line%%:*}
+		rel=${f#"$SRC"/}
+		n=${line#*:}; n=${n%%:*}
+		kind=warning
+		[[ $line == *": error:"* ]] && kind=error
+		if [ -n "${CHANGED[$rel:$n]+x}" ]; then
+			echo "  $line"
+		elif [ $kind = error ]; then
+			echo "  $line"
+		fi
+	done
+}
+
+# run_build NAME ARCH CC CONFIGTARGET [scripts/config args...]
+run_build() {
+	local name=$1 arch=$2 cc=$3 cfgtarget=$4
+	shift 4
+	local dir=$OUT/$name logf=$OUT/$name.log
+	local mk=(make -C "$SRC" O="$dir" ARCH="$arch" -j"$JOBS" -s)
+	local s rc hits
+
+	[ -n "${CROSS[$arch]:-}" ] && mk+=(CROSS_COMPILE="${CROSS[$arch]}")
+	[ "$cc" = clang ] && mk+=(CC=clang)
+
+	log "$name: configuring ($cfgtarget)"
+	mkdir -p "$dir"
+	{
+		if [ "$cfgtarget" = randconfig ]; then
+			KCONFIG_ALLCONFIG=$OUT/rand.allconfig "${mk[@]}" randconfig
+		else
+			"${mk[@]}" "$cfgtarget"
+		fi
+		if [ "$cfgtarget" = allnoconfig ]; then
+			"$SRC"/scripts/config --file "$dir/.config" \
+				-e COMPILE_TEST -e MODULES
+			for s in "${DEPS[@]}"; do
+				"$SRC"/scripts/config --file "$dir/.config" -e "$s"
+			done
+		fi
+		for s in "${SYMS[@]}"; do
+			"$SRC"/scripts/config --file "$dir/.config" -m "$s"
+		done
+		# Report the warnings, don't stop at them
+		"$SRC"/scripts/config --file "$dir/.config" -d WERROR \
+			"${NOSIGN[@]}" "$@"
+		"${mk[@]}" olddefconfig
+	} >"$logf" 2>&1
+
+	# A tristate set to m may need y if its parent is bool only; dependencies
+	# enabling dependencies may need another round.
+	for _ in 1 2 3; do
+		syms_enabled "$dir/.config" && break
+		if [ "$cfgtarget" = allnoconfig ]; then
+			for s in "${DEPS[@]}"; do
+				"$SRC"/scripts/config --file "$dir/.config" -e "$s"
+			done
+		fi
+		for s in "${SYMS[@]}"; do
+			"$SRC"/scripts/config --file "$dir/.config" -e "$s"
+		done
+		"${mk[@]}" olddefconfig >>"$logf" 2>&1
+	done
+	# What the -d options asked for and the configuration kept anyway
+	local o kept=()
+	while [ $# -gt 0 ]; do
+		if [ "$1" = -d ]; then
+			o=$2
+			grep -qE "^CONFIG_$o=(y|m)\$" "$dir/.config" && kept+=("$o")
+			shift
+		fi
+		shift
+	done
+	if ! syms_enabled "$dir/.config"; then
+		log "$name: skipped, the touched drivers are not enabled in it"
+		RESULTS+=("SKIP  $name (dependencies of ${SYMS[*]} not met)")
+		return 0
+	fi
+	if [ ${#kept[@]} -gt 0 ]; then
+		log "$name: skipped, ${kept[*]} selected by other options"
+		RESULTS+=("SKIP  $name (CONFIG_${kept[*]} selected by other options, see the minimal build)")
+		return 0
+	fi
+
+	log "$name: building ${DIRS[*]}"
+	local targets=()
+	for s in "${DIRS[@]}"; do targets+=("$s/"); done
+	local extra=(W=1)
+	[ $HAVE_SPARSE = 1 ] && [ "$cc" = gcc ] && [ "$cfgtarget" = allmodconfig ] && extra+=(C=1)
+	# Force the touched files to be rebuilt so their warnings show up again
+	for s in "${FILES[@]}"; do [ -f "$SRC/$s" ] && touch "$SRC/$s"; done
+	"${mk[@]}" "${extra[@]}" "${targets[@]}" >>"$logf" 2>&1
+	rc=$?
+
+	hits=$(filter_log "$logf")
+	if [ $rc -ne 0 ]; then
+		RESULTS+=("FAIL  $name (build error, see $logf)")
+		FAILED=1
+		[ -n "$hits" ] && RESULTS+=("$hits")
+		[ -z "$hits" ] && RESULTS+=("$(grep -m5 -E 'error|Error' "$logf" | sed 's/^/  /')")
+		[ $KEEPGOING = 1 ] || { summary; exit 1; }
+	elif [ -n "$hits" ]; then
+		RESULTS+=("WARN  $name (warnings on changed lines, see $logf)")
+		RESULTS+=("$hits")
+		FAILED=1
+	else
+		RESULTS+=("OK    $name")
+	fi
+}
+
+summary() {
+	echo
+	echo "==== ${0##*/} $VERSION: $BASE..HEAD ($(git rev-list --count "$BASE"..HEAD) commits) ===="
+	echo "directories: ${DIRS[*]}"
+	echo "symbols:     ${SYMS[*]}"
+	for s in "${SKIPPED[@]}"; do echo "not tested:  $s"; done
+	[ $HAVE_SPARSE = 0 ] && echo "not tested:  sparse (not installed)"
+	[ $HAVE_CLANG = 0 ] && echo "not tested:  clang"
+	echo
+	printf '%s\n' "${RESULTS[@]}"
+	echo
+	if [ $FAILED = 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi
+}
+
+log "series $BASE..HEAD, touching: ${DIRS[*]}"
+log "Kconfig symbols: ${SYMS[*]}"
+log "output in $OUT"
+
+# checkpatch
+if [ -x scripts/checkpatch.pl ]; then
+	cp_log=$OUT/checkpatch.log
+	git format-patch -q --stdout "$BASE"..HEAD | ./scripts/checkpatch.pl --strict -q - >"$cp_log" 2>&1
+	if grep -qE '^(ERROR|WARNING|CHECK):' "$cp_log"; then
+		RESULTS+=("NOTE  checkpatch --strict findings, see $cp_log")
+		RESULTS+=("$(grep -E '^(ERROR|WARNING|CHECK):' "$cp_log" | sort | uniq -c | sed 's/^/  /')")
+	else
+		RESULTS+=("OK    checkpatch --strict")
+	fi
+fi
+
+for a in "${USE_ARCHS[@]}"; do
+	run_build "$a-allmodconfig" "$a" gcc allmodconfig
+done
+
+if [ $HAVE_CLANG = 1 ]; then
+	for a in x86_64 i386; do
+		[[ " ${USE_ARCHS[*]} " == *" $a "* ]] || continue
+		run_build "$a-allmodconfig-clang" "$a" clang allmodconfig
+		break
+	done
+fi
+
+# Optional subsystems off, on the first x86 architecture available: they
+# can be disabled there, unlike on arm/arm64 where some are selected.
+OFFARCH=
+for a in i386 x86_64; do
+	[[ " ${USE_ARCHS[*]} " == *" $a "* ]] && { OFFARCH=$a; break; }
+done
+if [ -n "$OFFARCH" ]; then
+	# Minimal configuration: allnoconfig, the touched drivers and their
+	# dependencies only
+	mapfile -t DEPS < <(kconfig_deps_closure "${SYMS[@]}")
+	run_build "$OFFARCH-allnoconfig-min" "$OFFARCH" gcc allnoconfig
+	if [ -f "$OUT/$OFFARCH-allnoconfig-min/.config" ]; then
+		offs=()
+		IFS=, read -ra OFFS <<<"$OFF_LIST"
+		for o in "${OFFS[@]}"; do
+			grep -qE "^CONFIG_$o=(y|m)\$" "$OUT/$OFFARCH-allnoconfig-min/.config" ||
+				offs+=("$o")
+		done
+		[ ${#offs[@]} -gt 0 ] &&
+			RESULTS+=("  off in $OFFARCH-allnoconfig-min: ${offs[*]}")
+	fi
+
+	IFS=, read -ra OFFS <<<"$OFF_LIST"
+	for o in "${OFFS[@]}"; do
+		[ -n "$o" ] || continue
+		run_build "$OFFARCH-allmodconfig-no-$o" "$OFFARCH" gcc allmodconfig -d "$o"
+	done
+
+	if [ "$NRAND" -gt 0 ]; then
+		{
+			echo "CONFIG_COMPILE_TEST=y"
+			echo "CONFIG_MODULES=y"
+			for s in "${SYMS[@]}"; do echo "CONFIG_$s=m"; done
+		} >"$OUT/rand.allconfig"
+		for ((i = 1; i <= NRAND; i++)); do
+			run_build "$OFFARCH-randconfig-$i" "$OFFARCH" gcc randconfig
+		done
+	fi
+fi
+
+summary
+exit $FAILED
