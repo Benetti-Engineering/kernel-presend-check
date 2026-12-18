@@ -15,7 +15,7 @@ the Kconfig symbols that build them (`obj-$(CONFIG_X)` in the directory and
 parent Makefiles), and builds only those directories, with `W=1`, in:
 
 - `allmodconfig` for every architecture with a compiler available:
-  x86_64, i386, arm64, arm
+  x86_64, i386, arm64, arm, s390, alpha
 - `allmodconfig` built with clang, on x86
 - a minimal configuration: `allnoconfig` plus `COMPILE_TEST`, the touched
   drivers and their `depends on` dependencies. Most optional subsystems are
@@ -31,7 +31,15 @@ parent Makefiles), and builds only those directories, with `W=1`, in:
 Warnings are reported when they hit lines the series changed, so warnings
 already in the tree don't hide new ones. Build errors are always reported.
 It also runs `checkpatch.pl --strict` on the series, and sparse on the
-`allmodconfig` builds when sparse is installed.
+gcc `allmodconfig` builds when sparse is installed and recent enough for
+the tree (the kernel's `scripts/checker-valid.sh` decides). Distribution
+packages are often too old: build it from
+https://git.kernel.org/pub/scm/devel/sparse/sparse.git and put it in
+`PATH`.
+
+The build output of each configuration is shown as it runs, indented
+under its name, and saved in `<output>/<configuration>.log`. `-q` keeps
+it in the logs only.
 
 The exit status is 0 when every build passes with no warning on changed
 lines, 1 otherwise, 2 on usage errors.
@@ -45,9 +53,11 @@ lines, 1 otherwise, 2 on usage errors.
   -j N        parallel make jobs (default: nproc)
   -r N        number of random configurations (default: 10, 0 to skip)
   -O LIST     comma-separated options to disable one at a time
-  -a LIST     comma-separated architectures among: x86_64,i386,arm64,arm
+  -a LIST     comma-separated architectures among: x86_64,i386,arm64,arm,
+              s390,alpha
   -s          skip the clang builds
   -k          keep going: do not stop at the first failing build
+  -q          quiet: keep the build output in the logs only
   -V          print the version
 ```
 
@@ -55,8 +65,14 @@ lines, 1 otherwise, 2 on usage errors.
 
 - x86_64 and i386 use the host gcc. x86_64 also needs the libelf headers
   (objtool).
-- arm64 and arm use the first `aarch64-*-gcc` and `arm-*-gcc` found in
-  `PATH`. Set `KPC_TOOLCHAIN_PATH` to a colon-separated list of directories
+- arm64, arm, s390 and alpha use the first `aarch64-*-gcc`, `arm-*-gcc`,
+  `s390x-*-gcc` and `alpha-*-gcc` found in `PATH` (on Debian:
+  `gcc-aarch64-linux-gnu`, `gcc-arm-linux-gnueabihf`,
+  `gcc-s390x-linux-gnu`, `gcc-alpha-linux-gnu`). On Debian the cross gcc
+  packages conflict with `gcc-multilib`; to keep it, use the prebuilt
+  compilers from https://cdn.kernel.org/pub/tools/crosstool/ instead:
+  unpack them anywhere and add their `bin` directories to
+  `KPC_TOOLCHAIN_PATH`. Set `KPC_TOOLCHAIN_PATH` to a colon-separated list of directories
   to search first.
 - clang is used for the x86 clang build when installed. It is looked up in
   `PATH` before `KPC_TOOLCHAIN_PATH` is added, so that another clang in a
@@ -64,9 +80,9 @@ lines, 1 otherwise, 2 on usage errors.
 - Without the openssl headers, module signing is disabled in the
   configurations, since `scripts/sign-file` can't be built.
 
-The 0-day robot also builds architectures like s390 and alpha. The minimal
-configuration catches most of what they find, since those reports usually
-come from options being off rather than from the architecture itself. To
+The 0-day robot builds many more architectures. The minimal configuration
+catches most of what they find, since those reports usually come from
+options being off rather than from the architecture itself. To
 reproduce a robot report exactly, use its `reproduce` script and
 `kbuild/make.cross` from https://github.com/intel/lkp-tests.
 

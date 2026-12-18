@@ -12,7 +12,7 @@
 
 set -u
 
-VERSION=1.0.0
+VERSION=1.1.0
 
 usage() {
 	cat <<EOF
@@ -30,16 +30,23 @@ Options:
   -O LIST     comma-separated options to disable one at a time, keeping
               the touched drivers enabled
               (default: $DEFAULT_OFF)
-  -a LIST     comma-separated architectures among: x86_64,i386,arm64,arm
+  -a LIST     comma-separated architectures among: x86_64,i386,arm64,arm,
+              s390,alpha
               (default: all those with a compiler available)
   -s          skip the clang builds
   -k          keep going: do not stop at the first failing build
+  -q          quiet: keep the build output in the logs only
   -V          print the version and exit
   -h          show this help
 
-Cross compilers are looked up in PATH: aarch64-*-gcc for arm64 and
-arm-*-gcc for arm. Prepend their directory to PATH, or set
-KPC_TOOLCHAIN_PATH to a colon-separated list of directories to search.
+The build output of each configuration is shown as it runs, indented
+under its name, and saved in its log. Configuration output goes to the
+log only.
+
+Cross compilers are looked up in PATH: aarch64-*-gcc for arm64,
+arm-*-gcc for arm, s390x-*-gcc or s390-*-gcc for s390 and alpha-*-gcc
+for alpha. Prepend their directory to PATH, or set KPC_TOOLCHAIN_PATH to
+a colon-separated list of directories to search.
 clang is taken from PATH before KPC_TOOLCHAIN_PATH is added, or from
 KPC_CLANG.
 EOF
@@ -55,8 +62,9 @@ OFF_LIST=$DEFAULT_OFF
 ARCHS=
 NOCLANG=0
 KEEPGOING=0
+QUIET=0
 
-while getopts "b:o:j:r:O:a:skVh" opt; do
+while getopts "b:o:j:r:O:a:skqVh" opt; do
 	case $opt in
 	b) BASE=$OPTARG ;;
 	o) OUT=$OPTARG ;;
@@ -66,6 +74,7 @@ while getopts "b:o:j:r:O:a:skVh" opt; do
 	a) ARCHS=$OPTARG ;;
 	s) NOCLANG=1 ;;
 	k) KEEPGOING=1 ;;
+	q) QUIET=1 ;;
 	V) echo "${0##*/} $VERSION"; exit 0 ;;
 	h) usage; exit 0 ;;
 	*) usage >&2; exit 2 ;;
@@ -171,11 +180,13 @@ if command -v gcc >/dev/null; then
 fi
 c=$(find_cross 'aarch64-([a-z0-9_]+-)*(linux-gnu|linux)') && CROSS[arm64]=$c
 c=$(find_cross 'arm-([a-z0-9_]+-)*(eabi|linux-gnueabihf|linux-gnueabi)') && CROSS[arm]=$c
+c=$(find_cross 's390x?-([a-z0-9_]+-)*(linux-gnu|linux)') && CROSS[s390]=$c
+c=$(find_cross 'alpha-([a-z0-9_]+-)*(linux-gnu|linux)') && CROSS[alpha]=$c
 
 if [ -n "$ARCHS" ]; then
 	IFS=, read -ra WANT <<<"$ARCHS"
 else
-	WANT=(x86_64 i386 arm64 arm)
+	WANT=(x86_64 i386 arm64 arm s390 alpha)
 fi
 USE_ARCHS=()
 SKIPPED=()
@@ -193,8 +204,18 @@ done
 
 HAVE_CLANG=0
 [ $NOCLANG = 0 ] && [ -n "$CLANG" ] && [ -x "$CLANG" ] && HAVE_CLANG=1
+# sparse, if the kernel accepts it: a distribution one can be too old for
+# the tree, and the kernel then skips it with only a warning
 HAVE_SPARSE=0
-command -v sparse >/dev/null && HAVE_SPARSE=1
+SPARSE_WHY="not installed"
+if command -v sparse >/dev/null; then
+	if [ ! -f scripts/checker-valid.sh ] ||
+	   [ "$(sh scripts/checker-valid.sh sparse 2>/dev/null)" = 1 ]; then
+		HAVE_SPARSE=1
+	else
+		SPARSE_WHY="$(sparse --version 2>/dev/null | head -n1) is too old for this kernel"
+	fi
+fi
 
 # Without the openssl headers, scripts/sign-file cannot be built: don't
 # sign modules (MODULE_SIG and IMA_APPRAISE_MODSIG select it, and
@@ -364,8 +385,18 @@ run_build() {
 	[ $HAVE_SPARSE = 1 ] && [ "$cc" = gcc ] && [ "$cfgtarget" = allmodconfig ] && extra+=(C=1)
 	# Force the touched files to be rebuilt so their warnings show up again
 	for s in "${FILES[@]}"; do [ -f "$SRC/$s" ] && touch "$SRC/$s"; done
-	"${mk[@]}" "${extra[@]}" "${targets[@]}" >>"$logf" 2>&1
-	rc=$?
+	# Without -s, so that the files being built are listed too
+	local mkb=("${mk[@]}")
+	unset 'mkb[6]'
+	if [ $QUIET = 1 ]; then
+		"${mkb[@]}" "${extra[@]}" "${targets[@]}" >>"$logf" 2>&1
+		rc=$?
+	else
+		"${mkb[@]}" "${extra[@]}" "${targets[@]}" 2>&1 |
+			tee -a "$logf" | sed -u 's/^/    /'
+		rc=${PIPESTATUS[0]}
+		log "$name: build finished (exit $rc)"
+	fi
 
 	hits=$(filter_log "$logf")
 	if [ $rc -ne 0 ]; then
@@ -389,7 +420,7 @@ summary() {
 	echo "directories: ${DIRS[*]}"
 	echo "symbols:     ${SYMS[*]}"
 	for s in "${SKIPPED[@]}"; do echo "not tested:  $s"; done
-	[ $HAVE_SPARSE = 0 ] && echo "not tested:  sparse (not installed)"
+	[ $HAVE_SPARSE = 0 ] && echo "not tested:  sparse ($SPARSE_WHY)"
 	[ $HAVE_CLANG = 0 ] && echo "not tested:  clang"
 	echo
 	printf '%s\n' "${RESULTS[@]}"
