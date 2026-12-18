@@ -40,6 +40,8 @@ Options:
 Cross compilers are looked up in PATH: aarch64-*-gcc for arm64 and
 arm-*-gcc for arm. Prepend their directory to PATH, or set
 KPC_TOOLCHAIN_PATH to a colon-separated list of directories to search.
+clang is taken from PATH before KPC_TOOLCHAIN_PATH is added, or from
+KPC_CLANG.
 EOF
 }
 
@@ -74,6 +76,10 @@ die() { echo "error: $*" >&2; exit 2; }
 
 [ -f Kbuild ] && [ -f scripts/config ] || die "run it from the top of a kernel tree"
 SRC=$(pwd -P)
+
+# clang from the system PATH, or KPC_CLANG: a toolchain directory may
+# carry another clang (like a Buildroot host one) built for other uses
+CLANG=${KPC_CLANG:-$(command -v clang || true)}
 
 if [ -n "${KPC_TOOLCHAIN_PATH:-}" ]; then
 	PATH=$KPC_TOOLCHAIN_PATH:$PATH
@@ -186,7 +192,7 @@ done
 [ ${#USE_ARCHS[@]} -gt 0 ] || die "no usable compiler"
 
 HAVE_CLANG=0
-[ $NOCLANG = 0 ] && command -v clang >/dev/null && HAVE_CLANG=1
+[ $NOCLANG = 0 ] && [ -n "$CLANG" ] && [ -x "$CLANG" ] && HAVE_CLANG=1
 HAVE_SPARSE=0
 command -v sparse >/dev/null && HAVE_SPARSE=1
 
@@ -290,7 +296,7 @@ run_build() {
 	local s rc hits
 
 	[ -n "${CROSS[$arch]:-}" ] && mk+=(CROSS_COMPILE="${CROSS[$arch]}")
-	[ "$cc" = clang ] && mk+=(CC=clang)
+	[ "$cc" = clang ] && mk+=(CC="$CLANG")
 
 	log "$name: configuring ($cfgtarget)"
 	mkdir -p "$dir"

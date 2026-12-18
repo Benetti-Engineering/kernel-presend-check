@@ -58,7 +58,9 @@ lines, 1 otherwise, 2 on usage errors.
 - arm64 and arm use the first `aarch64-*-gcc` and `arm-*-gcc` found in
   `PATH`. Set `KPC_TOOLCHAIN_PATH` to a colon-separated list of directories
   to search first.
-- clang is used for the x86 clang build when installed.
+- clang is used for the x86 clang build when installed. It is looked up in
+  `PATH` before `KPC_TOOLCHAIN_PATH` is added, so that another clang in a
+  toolchain directory is not picked up; set `KPC_CLANG` to choose one.
 - Without the openssl headers, module signing is disabled in the
   configurations, since `scripts/sign-file` can't be built.
 
