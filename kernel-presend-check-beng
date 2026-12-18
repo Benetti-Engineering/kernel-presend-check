@@ -1,0 +1,33 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# kernel-presend-check-beng - run kernel-presend-check with the toolchains
+# of the Benetti Engineering build machine. Takes the same options.
+#
+# Each directory can be changed through its variable. Directories that
+# don't exist are left out, with a warning, and the architectures they
+# provide are then reported as not tested.
+
+TOOLS=${KPC_TOOLS:-/data/br-runtime-tests}
+
+# sparse built from https://git.kernel.org/pub/scm/devel/sparse/sparse.git
+SPARSE_BIN=${KPC_SPARSE_BIN:-$TOOLS/tools/sparse/bin}
+# kernel.org crosstool compilers, https://cdn.kernel.org/pub/tools/crosstool/
+CROSSTOOL=${KPC_CROSSTOOL:-$TOOLS/crosstool/gcc-16.2.0-nolibc}
+# arm and arm64 compilers: a Buildroot host directory
+ARM_BIN=${KPC_ARM_BIN:-$TOOLS/px30-drv/panfrost/host/bin}
+
+dirs=()
+for d in "$SPARSE_BIN" "$CROSSTOOL/alpha-linux/bin" \
+	 "$CROSSTOOL/s390-linux/bin" "$ARM_BIN"; do
+	if [ -d "$d" ]; then
+		dirs+=("$d")
+	else
+		echo "${0##*/}: warning: $d not found, left out" >&2
+	fi
+done
+
+KPC_TOOLCHAIN_PATH=$(IFS=:; echo "${dirs[*]}")${KPC_TOOLCHAIN_PATH:+:$KPC_TOOLCHAIN_PATH}
+export KPC_TOOLCHAIN_PATH
+
+exec "$(dirname "$(readlink -f "$0")")/kernel-presend-check" "$@"

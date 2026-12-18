@@ -100,6 +100,21 @@ SKIP  i386-allmodconfig-no-PM (CONFIG_PM selected by other options, see the mini
 RESULT: FAIL
 ```
 
+## Wrapper for the Benetti Engineering build machine
+
+`kernel-presend-check-beng` runs `kernel-presend-check` with that
+machine's toolchains in `KPC_TOOLCHAIN_PATH`, and takes the same options:
+
+- sparse in `/data/br-runtime-tests/tools/sparse/bin` (`KPC_SPARSE_BIN`)
+- kernel.org gcc 16.2.0 for alpha and s390 in
+  `/data/br-runtime-tests/crosstool/gcc-16.2.0-nolibc` (`KPC_CROSSTOOL`)
+- arm and arm64 gcc from a Buildroot host directory,
+  `/data/br-runtime-tests/px30-drv/panfrost/host/bin` (`KPC_ARM_BIN`)
+
+`KPC_TOOLS` changes the `/data/br-runtime-tests` prefix of all three.
+A directory that is missing is left out with a warning. Copy it as a
+starting point for another machine.
+
 ## License
 
 GPL-2.0-or-later
